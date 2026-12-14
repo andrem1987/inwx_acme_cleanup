@@ -29,16 +29,24 @@ import os
 import struct
 import sys
 import time
+import urllib.error
 import urllib.request
 from datetime import datetime
 
 API_LIVE = "https://api.domrobot.com/jsonrpc/"
 API_OTE = "https://api.ote.domrobot.com/jsonrpc/"
 ACME_PREFIX = "_acme-challenge"
+DELETE_PAUSE = 0.3  # Sekunden zwischen zwei Löschaufrufen
 
 
 class InwxError(Exception):
-    pass
+    def __init__(self, msg, code=None):
+        super().__init__(msg)
+        self.code = code
+
+
+class InwxTransientError(InwxError):
+    """Leere/kaputte Antwort, Timeout, HTTP 429/5xx – erneuter Versuch sinnvoll."""
 
 
 class InwxClient:
@@ -48,19 +56,47 @@ class InwxClient:
             urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())
         )
 
-    def call(self, method, params=None):
+    def call(self, method, params=None, retries=4):
         payload = json.dumps({"method": method, "params": params or {}}).encode()
-        req = urllib.request.Request(
-            self.url,
-            data=payload,
-            headers={"Content-Type": "application/json", "User-Agent": "inwx-acme-cleanup/1.0"},
-        )
-        with self.opener.open(req, timeout=60) as resp:
-            data = json.loads(resp.read().decode())
-        code = data.get("code")
-        if code not in (1000, 1001):
-            raise InwxError(f"{method}: {code} {data.get('msg')} {data.get('reason', '')}".strip())
-        return data.get("resData", {}) or {}
+        delay = 2
+        for attempt in range(1, retries + 1):
+            req = urllib.request.Request(
+                self.url,
+                data=payload,
+                headers={"Content-Type": "application/json", "User-Agent": "inwx-acme-cleanup/1.1"},
+            )
+            try:
+                with self.opener.open(req, timeout=60) as resp:
+                    status = resp.status
+                    raw = resp.read().decode("utf-8", errors="replace")
+                if not raw.strip():
+                    raise InwxTransientError(f"{method}: leere Antwort von der API (HTTP {status})")
+                try:
+                    data = json.loads(raw)
+                except ValueError:
+                    raise InwxTransientError(
+                        f"{method}: keine gültige JSON-Antwort (HTTP {status}): {raw[:200]!r}"
+                    )
+            except urllib.error.HTTPError as e:
+                err = InwxTransientError if e.code == 429 or e.code >= 500 else InwxError
+                last = err(f"{method}: HTTP {e.code} {e.reason}")
+                if err is InwxError:
+                    raise last
+            except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+                last = InwxTransientError(f"{method}: Verbindungsfehler: {e}")
+            except InwxTransientError as e:
+                last = e
+            else:
+                code = data.get("code")
+                if code not in (1000, 1001):
+                    raise InwxError(f"{method}: {code} {data.get('msg')} {data.get('reason', '')}".strip(), code)
+                return data.get("resData", {}) or {}
+
+            if attempt < retries:
+                print(f"\n  {last} – neuer Versuch in {delay}s ({attempt}/{retries - 1})")
+                time.sleep(delay)
+                delay *= 2
+        raise last
 
     def login(self, user, password, shared_secret=None):
         res = self.call("account.login", {"user": user, "pass": password})
@@ -95,7 +131,12 @@ class InwxClient:
         return res.get("record", []) or []
 
     def delete_record(self, record_id):
-        self.call("nameserver.deleteRecord", {"id": int(record_id)})
+        try:
+            self.call("nameserver.deleteRecord", {"id": int(record_id)})
+        except InwxError as e:
+            # 2303 = Objekt existiert nicht -> wurde bereits (z. B. beim ersten Versuch) gelöscht
+            if e.code != 2303:
+                raise
 
 
 def totp(secret, interval=30, digits=6):
@@ -196,14 +237,23 @@ def process_domain(client, domain, args):
             print("Übersprungen.")
             return
 
-    ok = 0
-    for r in acme:
+    failed = 0
+    for n, r in enumerate(acme, 1):
         try:
             client.delete_record(r["id"])
-            ok += 1
         except InwxError as e:
+            failed += 1
             print(f"  Fehler bei id={r.get('id')}: {e}")
-    print(f"{ok}/{len(acme)} gelöscht.")
+        print(f"\r  {n}/{len(acme)} verarbeitet", end="", flush=True)
+        time.sleep(DELETE_PAUSE)
+    print()
+
+    # Kontrolle: was ist tatsächlich noch da?
+    remaining = [r for r in client.records(domain) if is_acme(r)]
+    print(f"{len(acme) - len(remaining)}/{len(acme)} gelöscht, {len(remaining)} noch vorhanden"
+          + (f", {failed} Fehlermeldung(en)" if failed else "") + ".")
+    if remaining:
+        print("Tipp: Domain einfach noch einmal auswählen, um den Rest zu löschen.")
 
 
 def main():
@@ -248,8 +298,8 @@ def main():
             for idx in indices:
                 try:
                     process_domain(client, domains[idx], args)
-                except InwxError as e:
-                    print(f"Fehler bei {domains[idx]}: {e}")
+                except Exception as e:
+                    print(f"\nFehler bei {domains[idx]}: {e}")
             pause()
     finally:
         client.logout()
