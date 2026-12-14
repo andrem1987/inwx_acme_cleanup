@@ -6,6 +6,7 @@ Python-Script zum Löschen alter ACME-TXT-Records (`_acme-challenge`) bei INWX �
 
 - Listet alle Nameserver-Zonen mit der Anzahl der ACME-TXT-Records auf
 - Auswahl einer oder mehrerer Domains (`3`, `1,4`, `2-5`, `a` = alle)
+- Nach jeder Bereinigung zurück zur Übersicht mit aktualisierten Zahlen; `r` lädt neu, `q` beendet
 - Sichert vor dem Löschen alle übrigen Records (ohne ACME) als JSON
 - Löscht die ACME-TXT-Records nach Bestätigung
 - Unterstützt 2FA (TOTP), Dry-Run und die INWX-Testumgebung (OTE)

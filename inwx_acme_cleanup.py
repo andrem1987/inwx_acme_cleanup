@@ -5,9 +5,10 @@ inwx_acme_cleanup.py – löscht alte ACME-TXT-Records (_acme-challenge) bei INW
 Ablauf:
   1. Login bei der INWX-API (optional mit 2FA/TOTP)
   2. Alle Domains (Nameserver-Zonen) auflisten, mit Anzahl der ACME-TXT-Records
-  3. Domain(s) auswählen
+  3. Domain(s) auswählen (q = beenden)
   4. Alle übrigen Records (ohne ACME) als JSON sichern
   5. Nach Bestätigung die ACME-TXT-Records löschen
+  6. Zurück zur Übersicht (2), bis mit q beendet wird
 
 Zugangsdaten (Umgebungsvariablen oder interaktive Abfrage):
   INWX_USER            Benutzername
@@ -148,6 +149,63 @@ def backup(domain, records, backup_dir):
     return path
 
 
+def pause():
+    input("\nWeiter mit Enter … ")
+
+
+def show_overview(client, domains):
+    print(f"\n{'Nr':>4}  {'Domain':<45} {'ACME-TXT':>8}  {'Records':>7}")
+    print("-" * 70)
+    total = 0
+    for i, d in enumerate(domains, 1):
+        try:
+            recs = client.records(d)
+            acme = sum(1 for r in recs if is_acme(r))
+            total += acme
+            print(f"{i:>4}  {d:<45} {acme:>8}  {len(recs):>7}")
+        except InwxError as e:
+            print(f"{i:>4}  {d:<45} {'Fehler':>8}  ({e})")
+    print("-" * 70)
+    print(f"      {'Summe':<45} {total:>8}\n")
+    if total == 0:
+        print("Aktuell keine ACME-TXT-Records vorhanden.\n")
+
+
+def process_domain(client, domain, args):
+    recs = client.records(domain)  # frisch laden, falls sich etwas geändert hat
+    acme = [r for r in recs if is_acme(r)]
+    rest = [r for r in recs if not is_acme(r)]
+
+    print(f"\n=== {domain} ===")
+    if not acme:
+        print("Keine ACME-TXT-Records, übersprungen.")
+        return
+
+    path = backup(domain, rest, args.backup_dir)
+    print(f"Sicherung ({len(rest)} Records ohne ACME): {path}")
+
+    print(f"{len(acme)} ACME-TXT-Record(s):")
+    for r in acme:
+        print(f"  id={r.get('id'):<10} {r.get('name')}  \"{r.get('content')}\"")
+
+    if args.dry_run:
+        print("Dry-Run: nichts gelöscht.")
+        return
+    if not args.yes:
+        if input(f"Diese {len(acme)} Record(s) löschen? [j/N] ").strip().lower() not in ("j", "ja", "y", "yes"):
+            print("Übersprungen.")
+            return
+
+    ok = 0
+    for r in acme:
+        try:
+            client.delete_record(r["id"])
+            ok += 1
+        except InwxError as e:
+            print(f"  Fehler bei id={r.get('id')}: {e}")
+    print(f"{ok}/{len(acme)} gelöscht.")
+
+
 def main():
     ap = argparse.ArgumentParser(description="Alte ACME-TXT-Records bei INWX löschen")
     ap.add_argument("--ote", action="store_true", help="INWX-Testumgebung (OTE) verwenden")
@@ -172,69 +230,27 @@ def main():
         if not domains:
             sys.exit("Keine Nameserver-Zonen gefunden.")
 
-        zone_data = {}
-        print(f"\n{'Nr':>4}  {'Domain':<45} {'ACME-TXT':>8}  {'Records':>7}")
-        print("-" * 70)
-        for i, d in enumerate(domains, 1):
+        while True:
+            show_overview(client, domains)
+            sel = input("Domain(s) wählen (z. B. 3 | 1,4 | 2-5 | a = alle | r = neu laden | q = beenden): ").strip().lower()
+            if sel in ("q", "quit", "exit", "beenden"):
+                print("Beendet.")
+                break
+            if sel in ("", "r"):
+                continue
             try:
-                recs = client.records(d)
-                acme = [r for r in recs if is_acme(r)]
-                zone_data[d] = recs
-                print(f"{i:>4}  {d:<45} {len(acme):>8}  {len(recs):>7}")
-            except InwxError as e:
-                zone_data[d] = None
-                print(f"{i:>4}  {d:<45} {'Fehler':>8}  ({e})")
-
-        total = sum(len([r for r in v if is_acme(r)]) for v in zone_data.values() if v)
-        print("-" * 70)
-        print(f"      {'Summe':<45} {total:>8}\n")
-        if total == 0:
-            print("Keine ACME-TXT-Records vorhanden – nichts zu tun.")
-            return
-
-        sel = input("Domain(s) wählen (z. B. 3 | 1,4 | 2-5 | a = alle, leer = Abbruch): ")
-        if not sel.strip():
-            print("Abgebrochen.")
-            return
-        try:
-            indices = parse_selection(sel, len(domains))
-        except ValueError as e:
-            sys.exit(f"Ungültige Auswahl: {e}")
-
-        for idx in indices:
-            domain = domains[idx]
-            recs = client.records(domain)  # frisch laden, falls sich etwas geändert hat
-            acme = [r for r in recs if is_acme(r)]
-            rest = [r for r in recs if not is_acme(r)]
-
-            print(f"\n=== {domain} ===")
-            if not acme:
-                print("Keine ACME-TXT-Records, übersprungen.")
+                indices = parse_selection(sel, len(domains))
+            except ValueError as e:
+                print(f"Ungültige Auswahl: {e}")
+                pause()
                 continue
 
-            path = backup(domain, rest, args.backup_dir)
-            print(f"Sicherung ({len(rest)} Records ohne ACME): {path}")
-
-            print(f"{len(acme)} ACME-TXT-Record(s):")
-            for r in acme:
-                print(f"  id={r.get('id'):<10} {r.get('name')}  \"{r.get('content')}\"")
-
-            if args.dry_run:
-                print("Dry-Run: nichts gelöscht.")
-                continue
-            if not args.yes:
-                if input(f"Diese {len(acme)} Record(s) löschen? [j/N] ").strip().lower() not in ("j", "ja", "y", "yes"):
-                    print("Übersprungen.")
-                    continue
-
-            ok = 0
-            for r in acme:
+            for idx in indices:
                 try:
-                    client.delete_record(r["id"])
-                    ok += 1
+                    process_domain(client, domains[idx], args)
                 except InwxError as e:
-                    print(f"  Fehler bei id={r.get('id')}: {e}")
-            print(f"{ok}/{len(acme)} gelöscht.")
+                    print(f"Fehler bei {domains[idx]}: {e}")
+            pause()
     finally:
         client.logout()
 
